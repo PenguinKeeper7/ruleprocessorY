@@ -40,6 +40,20 @@ std::vector<std::string> split(const std::string& input_string, char delimiter) 
     return internal;
 }
 
+void debug_file_log(const std::string& debug_file_name, const std::string& message) {
+    std::ofstream debugFile(debug_file_name, std::ios::app);
+
+    if (!debugFile.is_open()) {
+        std::cerr << "Error opening debug file for appending!" << std::endl;
+        return;
+    }
+    debugFile << message;
+
+    // Close the file
+    debugFile.close();
+
+}
+
 bool sort_lineorder_rules(const std::pair<unsigned long ,std::vector<Rule>> &a, const std::pair<unsigned long ,std::vector<Rule>> &b)
 {
     return (a.first < b.first);
@@ -59,10 +73,12 @@ static void show_usage() {
     << "\t--optimize-similar-op\t\tRemove one of the rules that performs a similar operation \"$1 ^1\" and \"^1 $1\"\n"
     << "\t--optimize-all\t\t\tAll the optimizations!\n"
     << "\t--optimize-compare COMPARE_FILE\tRemove rules from RULE_FILE found in COMPARE_FILE (like similar-op)\n"
-    << "\t--optimize-debug\t\tShow the modified rules in STDOUT\n"
-    << "\t--optimize-slow\t\t\tDo not use memory to store data\n"
+    << "\t--optimize-debug [DEBUG_FILE]\tShow the modified rules in STDOUT if output file is not specified\n"
+    << "\t--optimize-slow\t\t\tDo not use memory to store data (not recommended)\n"
     << "\t--optimized-words\t\tLose cracks, but remove more rules. !USE_WITH_CAUTION!\n"
-    << "Version: 1.2\n\n"
+    << "\t--show-rule [DELIMITER]\t\tPrint out the rule prior to the plain. Delimiter optional (not \\0 or -). Default: \\t\n\n"
+    << "\t--format-rules\t\tPerform no actions, only format rules.\n"
+    << "Version: 1.3.1\n\n"
     << std::endl;
 }
 
@@ -82,6 +98,7 @@ int duplicates_removed_level_3 = 0;
 int redundant_removed = 0;
 bool is_processing{true};
 bool optimize_debug{false};
+std::string optimize_debug_file;
 std::vector<std::string> invalid_lines;
 
 // Convert from Hashcat to TSV format (for RuleProcessorY)
@@ -137,7 +154,12 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
         	}
         	
             // check for hex notation
-            if (rule.substr(offset + 1, 2) == "\\x" || rule.substr(offset + 2, 2) == "\\x") {
+
+            if (rule.length() >= (offset+9) && (rule.substr(offset + 1, 2) == "\\x" && rule.substr(offset + 5, 2) == "\\x")) {
+                formatted_rule += rule.substr(offset, 9) + '\t';
+                offset += 9;
+            }
+            else if (rule.length() >= (offset+6) && (rule.substr(offset + 1, 2) == "\\x" || rule.substr(offset + 2, 2) == "\\x")) {
                 formatted_rule += rule.substr(offset, 6) + '\t';
                 offset += 6;
             }
@@ -151,9 +173,14 @@ std::string convert_from_hashcat(unsigned long line_counter, std::string rule) {
             offset = 254;
             // error if the baseRule is unknown
         else {
-            std::cerr << "Unknown rule format on line " << line_counter << ": " << baseRule << ':' << rule << std::endl;
+            std::cerr << "Unknown rule function [" << line_counter << "]: \"" << baseRule << "\"" << std::endl;
             offset = 254;
+            return "!!!INVALID_RULE!!!";
         }
+    }
+    // Remove last \t
+    if (!formatted_rule.empty() && formatted_rule.back() == '\t') {
+        formatted_rule.pop_back();
     }
     return formatted_rule;
 }
@@ -204,14 +231,24 @@ void process_stage1_thread(const std::vector<std::string>& test_words) {
             }
             // else
             redundant_removed++;
-            if (optimize_debug) {
+            if (optimize_debug) {  // Debug values
                 std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
-                std::cout << "Deleted:\t";
-                for (int i = 0; i < rule_set_pair.second.size(); i++) {
-                    rule_set_pair.second[i].print();
-                    if (i != rule_set_pair.second.size() - 1) std::cout << '\t';
+                if(!optimize_debug_file.empty()) {
+                    std::string debug_file_output_buffer = "Deleted:\t";
+                    for (int i = 0; i < rule_set_pair.second.size(); i++) {
+                        debug_file_output_buffer.append(rule_set_pair.second[i].print(2));
+                        if (i != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
+                    }
+                    debug_file_output_buffer += '\n';
+                    debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                } else {
+                    std::cerr << "Deleted:\t";
+                    for (int i = 0; i < rule_set_pair.second.size(); i++) {
+                        rule_set_pair.second[i].print(1);
+                        if (i != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                    }
+                    std::cerr << std::endl;
                 }
-                std::cout << std::endl;
                 new_lock.unlock();
             }
         }
@@ -283,20 +320,34 @@ void process_stage2_thread(const std::vector<std::string>& test_words) {
                         if (modify) {
                             found_new = true;
                             std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
-                            if(optimize_debug) {
-                                std::cout << "Before:\t";
+                            if(optimize_debug && !optimize_debug_file.empty()) {
+                                std::string debug_file_output_buffer = "Before:\t";
                                 for (Rule rule: rule_set_pair.second) {
-                                    rule.print();
-                                    std::cout << '\t';
+                                    debug_file_output_buffer.append(rule.print(2));
+                                    debug_file_output_buffer += '\t';
+                                }
+                                debug_file_output_buffer += '\n';
+                                debug_file_output_buffer += "After:\t";
+                                for (Rule rule: rule_power_set_item) {
+                                    debug_file_output_buffer.append(rule.print(2));
+                                    debug_file_output_buffer += '\t';
+                                }
+                                debug_file_output_buffer += '\n';
+                                debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                            } else if(optimize_debug) {
+                                std::cerr << "Before:\t";
+                                for (Rule rule: rule_set_pair.second) {
+                                    rule.print(1);
+                                    std::cerr << '\t';
                                 }
 
-                                std::cout << std::endl;
-                                std::cout << "After:\t";
+                                std::cerr << std::endl;
+                                std::cerr << "After:\t";
                                 for (Rule rule: rule_power_set_item) {
-                                    rule.print();
-                                    std::cout << '\t';
+                                    rule.print(1);
+                                    std::cerr << '\t';
                                 }
-                                std::cout << std::endl;
+                                std::cerr << std::endl;
                             }
                             // Add improved / optimized rule
                             std::pair<unsigned long, std::vector<Rule>> improved_pair (rule_set_pair.first, std::move(rule_power_set_item));
@@ -451,14 +502,23 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
                         duplicates_removed_level_3_compare++;
 
                         std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
-                        if(optimize_debug) {
-                            std::cout << std::endl;
-                            std::cout << "Deleted:\t";
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer = "\nDeleted:\t";
                             for(int j = 0; j < all_rules[rule_iterator].second.size(); j++) {
-                                all_rules[rule_iterator].second[j].print();
-                                if(j != all_rules[rule_iterator].second.size()-1) std::cout << '\t';
+                                debug_file_output_buffer.append(all_rules[rule_iterator].second[j].print(2));
+                                if(j != all_rules[rule_iterator].second.size()-1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        }
+                        else if(optimize_debug) {
+                            std::cerr << std::endl;
+                            std::cerr << "Deleted:\t";
+                            for(int j = 0; j < all_rules[rule_iterator].second.size(); j++) {
+                                all_rules[rule_iterator].second[j].print(1);
+                                if(j != all_rules[rule_iterator].second.size()-1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
                         }
                         bad_rule_objects.push_back(std::move(rule_set_pair));
                         new_lock.unlock();
@@ -512,20 +572,37 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
                             good_rule_objects.emplace_back(rule_set_pair);
                             bad_rule_objects.emplace_back(rule_set_comparison_pair);
                         }
-                        if (optimize_debug) {
-                            if(!rule_set_is_good) std::cout << "Kept:\t\t";
-                            if(rule_set_is_good) std::cout << "Exists:\t\t";
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer;
+                            if(!rule_set_is_good) debug_file_output_buffer = "Kept:\t\t";
+                            if(rule_set_is_good) debug_file_output_buffer = "Exists:\t\t";
                             for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                rule_set_pair.second[j].print();
-                                if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
-                            std::cout << "Deleted:\t";
+
+                            debug_file_output_buffer += "\nDeleted:\t";
                             for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
-                                rule_set_comparison_pair.second[j].print();
-                                if (j != rule_set_comparison_pair.second.size() - 1) std::cout << '\t';
+                                debug_file_output_buffer.append(rule_set_comparison_pair.second[j].print(2));
+                                if (j != rule_set_comparison_pair.second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        }
+                        else  if (optimize_debug) {
+                            if(!rule_set_is_good) std::cerr << "Kept:\t\t";
+                            if(rule_set_is_good) std::cerr << "Exists:\t\t";
+                            for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                rule_set_pair.second[j].print(1);
+                                if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
+                            std::cerr << "Deleted:\t";
+                            for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                rule_set_comparison_pair.second[j].print(1);
+                                if (j != rule_set_comparison_pair.second.size() - 1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
                         }
                         good_lock.unlock();
                         continue;
@@ -545,20 +622,38 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
                             good_rule_objects.emplace_back(rule_set_comparison_pair);
                             bad_rule_objects.emplace_back(rule_set_pair);
                         }
-                        if(optimize_debug) {
-                            if(!rule_set_is_good) std::cout << "Kept:\t\t";
-                            if(rule_set_is_good) std::cout << "Exists:\t\t";
+
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer;
+                            if(!rule_set_is_good) debug_file_output_buffer = "Kept:\t\t";
+                            if(rule_set_is_good) debug_file_output_buffer = "Exists:\t\t";
                             for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
-                                rule_set_comparison_pair.second[j].print();
-                                if (j != rule_set_comparison_pair.second.size() - 1) std::cout << '\t';
+                                debug_file_output_buffer.append(rule_set_comparison_pair.second[j].print(2));
+                                if (j != rule_set_comparison_pair.second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
-                            std::cout << "Deleted:\t";
+
+                            debug_file_output_buffer += "\nDeleted:\t";
                             for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                rule_set_pair.second[j].print();
-                                if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        }
+                        else if(optimize_debug) {
+                            if(!rule_set_is_good) std::cerr << "Kept:\t\t";
+                            if(rule_set_is_good) std::cerr << "Exists:\t\t";
+                            for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                rule_set_comparison_pair.second[j].print(1);
+                                if (j != rule_set_comparison_pair.second.size() - 1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
+                            std::cerr << "Deleted:\t";
+                            for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                rule_set_pair.second[j].print(1);
+                                if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
                         }
                         good_lock.unlock();
                         continue;
@@ -584,20 +679,38 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
                                 good_rule_objects.emplace_back(rule_set_pair);
                                 bad_rule_objects.emplace_back(rule_set_comparison_pair);
                             }
-                            if(optimize_debug) {
-                                if(!rule_set_is_good) std::cout << "Kept:\t\t";
-                                if(rule_set_is_good) std::cout << "Exists:\t\t";
-                                    for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                        rule_set_pair.second[j].print();
-                                        if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
-                                    }
-                                    std::cout << std::endl;
-                                std::cout << "Deleted:\t";
-                                for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
-                                    rule_set_comparison_pair.second[j].print();
-                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cout << '\t';
+
+                            if(optimize_debug && !optimize_debug_file.empty()) {
+                                std::string debug_file_output_buffer;
+                                if(!rule_set_is_good) debug_file_output_buffer = "Kept:\t\t";
+                                if(rule_set_is_good) debug_file_output_buffer = "Exists:\t\t";
+                                for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                    debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                    if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
+
+                                debug_file_output_buffer += "\nDeleted:\t";
+                                for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                    debug_file_output_buffer.append(rule_set_comparison_pair.second[j].print(2));
+                                    if (j != rule_set_comparison_pair.second.size() - 1) debug_file_output_buffer += '\t';
+                                }
+                                debug_file_output_buffer += '\n';
+                                debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                            }
+                            else if(optimize_debug) {
+                                if(!rule_set_is_good) std::cerr << "Kept:\t\t";
+                                if(rule_set_is_good) std::cerr << "Exists:\t\t";
+                                for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                    rule_set_pair.second[j].print(1);
+                                    if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
+                                std::cerr << "Deleted:\t";
+                                for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                    rule_set_comparison_pair.second[j].print(1);
+                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
                             }
                         } else {
                             rule_set_comparison_pair.first = (rule_set_comparison_pair.first < rule_set_pair.first) ? rule_set_comparison_pair.first : rule_set_pair.first;
@@ -611,19 +724,34 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
                                 bad_rule_objects.emplace_back(rule_set_pair);
                             }
 
-                            if(optimize_debug) {
-                                std::cout << "Kept:\t\t";
+                            if(optimize_debug && !optimize_debug_file.empty()) {
+                                std::string debug_file_output_buffer = "Kept:\t\t";
                                 for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
-                                    rule_set_comparison_pair.second[j].print();
-                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cout << '\t';
+                                    debug_file_output_buffer.append(rule_set_comparison_pair.second[j].print(2));
+                                    if (j != rule_set_comparison_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
-                                std::cout << "Deleted:\t";
+
+                                debug_file_output_buffer += "\nDeleted:\t";
                                 for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                    rule_set_pair.second[j].print();
-                                    if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                    debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                    if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
+                                debug_file_output_buffer += '\n';
+                                debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                            }
+                            else if(optimize_debug) {
+                                std::cerr << "Kept:\t\t";
+                                for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                    rule_set_comparison_pair.second[j].print(1);
+                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
+                                std::cerr << "Deleted:\t";
+                                for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                    rule_set_pair.second[j].print(1);
+                                    if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
                             }
                         }
                         good_lock.unlock();
@@ -642,7 +770,7 @@ void process_stage3_thread(std::vector<std::pair<unsigned long, std::vector<Rule
     }
 }
 
-void process_stage3_thread_slow(std::vector<std::pair<unsigned long, std::vector<Rule>>>& all_rules, std::vector<std::pair<unsigned long, std::vector<Rule>>>& all_compare_rules, const std::vector<std::string>& test_words, bool optimize_similar_op) {
+void process_stage3_thread_slow(std::vector<std::pair<unsigned long, std::vector<Rule>>>& all_rules, std::vector<std::pair<unsigned long, std::vector<Rule>>>& all_compare_rules, const std::vector<std::string>& test_words, const bool optimize_similar_op) {
     // todo possible rewrite to check feasibility of file memory
     while(!rule_queue_stage_3.empty() || is_processing) {
         std::unique_lock<std::mutex> lock(lock_obj);
@@ -703,13 +831,22 @@ void process_stage3_thread_slow(std::vector<std::pair<unsigned long, std::vector
                         duplicates_removed_level_3_compare++;
 
                         std::unique_lock<std::mutex> new_lock(result_rule_mutex); // Lock
-                        if(optimize_debug) {
-                            std::cout << "Deleted:\t";
-                            for(int j = 0; j < all_rules[i].second.size(); j++) {
-                                all_rules[i].second[j].print();
-                                if(j != all_rules[i].second.size()-1) std::cout << '\t';
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer = "Deleted:\t\t";
+                            for (int j = 0; j < all_rules[i].second.size(); j++) {
+                                debug_file_output_buffer.append(all_rules[i].second[j].print(2));
+                                if (j != all_rules[i].second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        }
+                        else if(optimize_debug) {
+                            std::cerr << "Deleted:\t";
+                            for(int j = 0; j < all_rules[i].second.size(); j++) {
+                                all_rules[i].second[j].print(1);
+                                if(j != all_rules[i].second.size()-1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
                         }
                         bad_rule_objects.emplace_back(rule_set_pair);
                         new_lock.unlock();
@@ -777,20 +914,38 @@ void process_stage3_thread_slow(std::vector<std::pair<unsigned long, std::vector
                             bad_rule_objects.emplace_back(rule_set_comparison_pair);
                         }
                         good_lock.unlock();
-                        if(optimize_debug) {
-                            if(!rule_set_is_good) std::cout << "Kept:\t\t";
-                            if(rule_set_is_good) std::cout << "Exists:\t";
+
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer;
+                            if(!rule_set_is_good) debug_file_output_buffer = "Kept:\t\t";
+                            if(rule_set_is_good) debug_file_output_buffer = "Exists:\t\t";
                             for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                rule_set_pair.second[j].print();
-                                if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
-                            std::cout << "Deleted:\t";
+
+                            debug_file_output_buffer += "\nDeleted:\t";
+                            for (int j = 0; j < all_rules[i].second.size(); j++) {
+                                debug_file_output_buffer.append(all_rules[i].second[j].print(2));
+                                if (j != all_rules[i].second.size() - 1) debug_file_output_buffer += '\t';
+                            }
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        }
+                        else if(optimize_debug) {
+                            if(!rule_set_is_good) std::cerr << "Kept:\t\t";
+                            if(rule_set_is_good) std::cerr << "Exists:\t";
+                            for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                rule_set_pair.second[j].print(1);
+                                if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
+                            std::cerr << "Deleted:\t";
                             for(int j = 0; j < all_rules[i].second.size(); j++) {
-                                all_rules[i].second[j].print();
-                                if(j != all_rules[i].second.size()-1) std::cout << '\t';
+                                all_rules[i].second[j].print(1);
+                                if(j != all_rules[i].second.size()-1) std::cerr << '\t';
                             }
-                            std::cout << std::endl;
+                            std::cerr << std::endl;
 //                        }
                         }
                         continue;
@@ -810,33 +965,64 @@ void process_stage3_thread_slow(std::vector<std::pair<unsigned long, std::vector
                             bad_rule_objects.emplace_back(rule_set_pair);
                         }
                         good_lock.unlock();
-                        if(optimize_debug) {
+
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer;
                             if(rule_set_is_good) { // rule set is already good
-                                std::cout << "Exists:\t";
+                                debug_file_output_buffer = "Exists:\t";
                                 for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                    rule_set_pair.second[j].print();
-                                    if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                    debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                    if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
-                                std::cout << "Deleted:\t";
+                                debug_file_output_buffer += "\tDeleted:\t";
                                 for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
-                                    rule_set_comparison_pair.second[j].print();
-                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cout << '\t';
+                                    debug_file_output_buffer.append(rule_set_comparison_pair.second[j].print(2));
+                                    if (j != rule_set_comparison_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
+                                debug_file_output_buffer += '\n';
+                                debug_file_log(optimize_debug_file, debug_file_output_buffer);
                             } else {
-                                std::cout << "Kept:\t";
+                                debug_file_output_buffer = "Kept:\t";
                                 for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
-                                    rule_set_comparison_pair.second[j].print();
-                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cout << '\t';
+                                    debug_file_output_buffer.append(rule_set_comparison_pair.second[j].print(2));
+                                    if (j != rule_set_comparison_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
-                                std::cout << "Deleted:\t";
+
+                                debug_file_output_buffer += "\nDeleted:\t";
                                 for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                    rule_set_pair.second[j].print();
-                                    if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                    debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                    if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                                 }
-                                std::cout << std::endl;
+                                debug_file_output_buffer += '\n';
+                            }
+                        }
+                        else if(optimize_debug) {
+                            if(rule_set_is_good) { // rule set is already good
+                                std::cerr << "Exists:\t";
+                                for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                    rule_set_pair.second[j].print(1);
+                                    if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
+                                std::cerr << "Deleted:\t";
+                                for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                    rule_set_comparison_pair.second[j].print(1);
+                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
+                            } else {
+                                std::cerr << "Kept:\t";
+                                for (int j = 0; j < rule_set_comparison_pair.second.size(); j++) {
+                                    rule_set_comparison_pair.second[j].print(1);
+                                    if (j != rule_set_comparison_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
+                                std::cerr << "Deleted:\t";
+                                for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                    rule_set_pair.second[j].print(1);
+                                    if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                                }
+                                std::cerr << std::endl;
                             }
                         }
                         continue;
@@ -872,20 +1058,36 @@ void process_stage3_thread_slow(std::vector<std::pair<unsigned long, std::vector
                                 bad_rule_objects.emplace_back(rule_set_pair);
                             }
                         }
-                        if(optimize_debug) {
-                            if(!rule_set_is_good) std::cout << "Kept:\t\t";
-                            if(rule_set_is_good) std::cout << "Exists:\t";
+
+                        if(optimize_debug && !optimize_debug_file.empty()) {
+                            std::string debug_file_output_buffer;
+                            if(!rule_set_is_good) debug_file_output_buffer = "Kept:\t\t";
+                            if(rule_set_is_good) debug_file_output_buffer = "Exists:\t";
                             for (int j = 0; j < rule_set_pair.second.size(); j++) {
-                                rule_set_pair.second[j].print();
-                                if (j != rule_set_pair.second.size() - 1) std::cout << '\t';
+                                debug_file_output_buffer.append(rule_set_pair.second[j].print(2));
+                                if (j != rule_set_pair.second.size() - 1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
-                            std::cout << "Deleted:\t";
+                            debug_file_output_buffer += "\nDeleted:\t";
                             for(int j = 0; j < all_rules[i].second.size(); j++) {
-                                all_rules[i].second[j].print();
-                                if(j != all_rules[i].second.size()-1) std::cout << '\t';
+                                debug_file_output_buffer.append(all_rules[i].second[j].print(2));
+                                if(j != all_rules[i].second.size()-1) debug_file_output_buffer += '\t';
                             }
-                            std::cout << std::endl;
+                            debug_file_output_buffer += '\n';
+                            debug_file_log(optimize_debug_file, debug_file_output_buffer);
+                        } else if(optimize_debug) {
+                            if(!rule_set_is_good) std::cerr << "Kept:\t\t";
+                            if(rule_set_is_good) std::cerr << "Exists:\t";
+                            for (int j = 0; j < rule_set_pair.second.size(); j++) {
+                                rule_set_pair.second[j].print(1);
+                                if (j != rule_set_pair.second.size() - 1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
+                            std::cerr << "Deleted:\t";
+                            for(int j = 0; j < all_rules[i].second.size(); j++) {
+                                all_rules[i].second[j].print(1);
+                                if(j != all_rules[i].second.size()-1) std::cerr << '\t';
+                            }
+                            std::cerr << std::endl;
                         }
                         good_lock.unlock();
                         continue;
@@ -924,6 +1126,8 @@ int main(int argc, const char *argv[]) {
     bool hashcat_input{false};
     bool hashcat_output{false};
     bool optimized_words{false};
+    bool format_rules{false};
+    char show_rule_delimiter = '\0';  // using null as False. This means null-bytes can not be used as delimiter.
     std::ios_base::sync_with_stdio(false); // unsync the IO of C and C++
     time_t absolute_start;
     time(&absolute_start);
@@ -984,6 +1188,19 @@ int main(int argc, const char *argv[]) {
             }
         }
 
+        if (std::string(argv[i]) == "--show-rule") {
+            if (i + 1 < argc && argv[i+1][0] != '-' && strlen(argv[i+1]) > 0) {
+                show_rule_delimiter = argv[i + 1][0];
+            } else {
+                show_rule_delimiter = '\t';
+            }
+        }
+
+        if (std::string(argv[i]) == "--format-rules") {
+            format_rules = true;
+            std::cerr << "Only formatting rules, all other flags relating to optimization will be ignored." << std::endl;
+        }
+
         if (std::string(argv[i]) == "--delimiter") {
             if (i + 1 < argc && argv[i+1][0] != '-' && strlen(argv[i+1]) > 0) {
                 if(strlen(argv[i+1]) > 1) {
@@ -992,7 +1209,15 @@ int main(int argc, const char *argv[]) {
                 }
                 delimiter = argv[i + 1][0];
             } else {
+                std::cerr << "You did not specify a delimiter. Using the default delimiter." << std::endl;
                 no_delimiter = true;
+            }
+        }
+
+        if (std::string(argv[i]) == "--optimize-debug") {
+            optimize_debug = true;
+            if (i + 1 < argc && argv[i+1][0] != '-' && strlen(argv[i+1]) > 0) {
+                optimize_debug_file = argv[i+1];
             }
         }
 
@@ -1016,7 +1241,12 @@ int main(int argc, const char *argv[]) {
         return 1;
     }
 
-    if(!(optimize_no_op || optimize_same_op || optimize_similar_op || !compare_rules.empty()) && (input_wordlist.empty() || input_rules.empty())) {
+    if((input_wordlist.empty() || input_rules.empty()) && !(optimize_no_op || optimize_same_op || optimize_similar_op || !compare_rules.empty()) && !format_rules) {
+        show_usage();
+        return 1;
+    }
+
+    if(!compare_rules.empty() && input_rules.empty()) {
         show_usage();
         return 1;
     }
@@ -1064,6 +1294,11 @@ int main(int argc, const char *argv[]) {
         }
         if(hashcat_input) {
             line = convert_from_hashcat(line_counter, line);
+            if(line == "!!!INVALID_RULE!!!") {
+                invalid_lines.push_back(std::move(line));
+                line_counter++;
+                continue;
+            }
         }
         std::string unescaped_line;
         // Unescape
@@ -1275,17 +1510,43 @@ int main(int argc, const char *argv[]) {
         std::cerr << "Completed parsing comparison rules" << std::endl;
     }
 
+    if(format_rules) {
+        line_counter = 1;
+        for(auto& rule_pairs : rule_objects) {
+            while(!ordered_comments.empty() && line_counter == ordered_comments[0].first) { // print comments
+                std::cout << ordered_comments[0].second << std::endl;
+                ordered_comments.erase(ordered_comments.begin());
+                line_counter++;
+            }
+            for(int i = 0; i < rule_pairs.second.size(); i++) {
+                rule_pairs.second[i].print(0, hashcat_output);
+                if(i != rule_pairs.second.size()-1) {
+                    if(hashcat_output) {
+                        std::cout << ' '; // hashcat formatting
+                    } else {
+                        if(!no_delimiter) {
+                            std::cout << delimiter; // RuleProcessorY formatting
+                        }
+                    }
+                }
+            }
+            std::cout << std::endl;
+            line_counter++;
+        }
+        return 0;
+    }
+
     if(optimize_no_op || optimize_same_op || (optimize_similar_op || !compare_rule_objects.empty())) {
         size_t original_rule_objects_size = rule_objects.size();
         std::vector<std::string> test_words;
         if(optimized_words) {
             for (int i = 0x20; i <= 0x7e; i++) {
-                test_words.emplace_back(15, char(i));
+                test_words.emplace_back(18, char(i));
             }
 
             std::string all_chars;
-            for (int i = 0x20; i <= 0x7e; i++) { // create a string with all possible hex values
-                for (int j = 0; j < 15; j++) {
+            for (int i = 0x20; i <= 0x7e; i++) { // create a string with all possible hex values (with less leniency)
+                for (int j = 4; j < 18; j++) {
                     all_chars.append(std::string(1, char(i)));
                     all_chars.append(std::string(1, 'a'));
                 }
@@ -1294,7 +1555,7 @@ int main(int argc, const char *argv[]) {
             reverse(all_chars.begin(), all_chars.end());
             test_words.push_back(all_chars);
 
-            for (int i = 3; i < 15; i++) { // create alphanumeric strings of different lengths
+            for (int i = 4; i < 18; i++) { // create alphanumeric strings of different lengths
                 std::string alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
                 if (i % 2 == 0) reverse(alphabet.begin(), alphabet.end()); // reverse every other alphabet
                 alphabet.erase(0, alphabet.length() - i - 1);
@@ -1479,7 +1740,7 @@ int main(int argc, const char *argv[]) {
 
                 queue_buffer.emplace_back(rule_set_pair);
                 if (queue_buffer.size() > 10) {
-                    std::unique_lock<std::mutex> lock(lock_obj); // push to queue
+                    std::unique_lock<std::mutex> lock(lock_obj); // push to queuedd
                     rule_queue.push(queue_buffer);
                     lock.unlock();
 
@@ -1840,7 +2101,7 @@ int main(int argc, const char *argv[]) {
                 line_counter++;
             }
             for(int i = 0; i < rule_pairs.second.size(); i++) {
-                rule_pairs.second[i].print();
+                rule_pairs.second[i].print(0, hashcat_output);
                 if(i != rule_pairs.second.size()-1) {
                     if(hashcat_output) {
                         std::cout << ' '; // hashcat formatting
@@ -1886,23 +2147,51 @@ int main(int argc, const char *argv[]) {
     char stream_buffer[4096];
     fin.rdbuf()->pubsetbuf(stream_buffer, sizeof(stream_buffer)); // set buffer for reading characters
     fin.open(input_wordlist);
-    while (std::getline(fin, file_line)) {
-        for (std::pair<unsigned long, std::vector<Rule>> &rule_pair: rule_objects) {
-            if (rule_pair.second[0].rule == ':') {
+
+    if(show_rule_delimiter == '\0') {  // Less neat code to have it be on the outer loop & optimize away extra operations. If equal to null, it is not set.
+        while (std::getline(fin, file_line)) {
+            for (std::pair<unsigned long, std::vector<Rule>> &rule_pair: rule_objects) {
+                if (rule_pair.second[0].rule == ':') {
+                    for (Rule &rule_item: rule_pair.second) {
+                        rule_item.process(file_line);
+                    }
+                    if (!file_line.empty()) {
+                        std::cout << file_line << '\n';
+                    }
+                    continue;
+                }
+                std::string new_plain{file_line};
                 for (Rule &rule_item: rule_pair.second) {
-                    rule_item.process(file_line);
+                    rule_item.process(new_plain);
                 }
-                if (!file_line.empty()) {
-                    std::cout << file_line << '\n';
+                if (file_line != new_plain && !new_plain.empty()) {
+                    std::cout << new_plain << '\n';
                 }
-                continue;
             }
-            std::string new_plain{file_line};
-            for (Rule &rule_item: rule_pair.second) {
-                rule_item.process(new_plain);
-            }
-            if (file_line != new_plain && !new_plain.empty()) {
-                std::cout << new_plain << '\n';
+        }
+    } else {  // Show processed plains + rules
+        while (std::getline(fin, file_line)) {
+            for (std::pair<unsigned long, std::vector<Rule>> &rule_pair: rule_objects) {
+                if (rule_pair.second[0].rule == ':') {
+                    for (Rule &rule_item: rule_pair.second) {
+                        rule_item.process(file_line);
+                    }
+                    if (!file_line.empty()) {
+                        std::cout << ":" << show_rule_delimiter << file_line << '\n';
+                    }
+                    continue;
+                }
+                std::string new_plain{file_line};
+                for (Rule &rule_item: rule_pair.second) {
+                    rule_item.process(new_plain);
+                }
+                if (file_line != new_plain && !new_plain.empty()) {
+                    for (Rule &rule_item: rule_pair.second) {
+                        rule_item.print(0, hashcat_output);
+                        std::cout << show_rule_delimiter;
+                    }
+                    std::cout << new_plain << '\n';
+                }
             }
         }
     }
